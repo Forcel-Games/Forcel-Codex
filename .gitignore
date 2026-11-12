@@ -1,0 +1,50 @@
+# PlatformIO build products and downloaded toolchain
+firmware/.pio/
+firmware/build/
+firmware/dist/
+installer/build/
+installer/dist/
+installer/release-files/
+
+# Legacy USB bridge and local Python environment
+bridge/
+**/.venv/
+**/venv/
+**/__pycache__/
+*.py[cod]
+
+# Firmware images, device dumps, and serial captures
+*.bin
+!installer/firmware/*.bin
+*.elf
+*.hex
+*.map
+*.dump
+*.log
+serial*.txt
+serial/
+logs/
+captures/
+*.nvs
+*.flash
+*.pcap
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+*.token
+*.secret
+*.secrets
+*nvs*.bin
+*flash*.bin
+
+# Editors and operating systems
+.DS_Store
+**/.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

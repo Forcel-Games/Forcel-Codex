@@ -1,0 +1,79 @@
+name: Build desktop installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "installer-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: macos-arm64
+          - runner: macos-15-intel
+            target: macos-intel
+          - runner: windows-2025
+            target: windows-x64
+          - runner: ubuntu-24.04
+            target: linux-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install pinned build dependencies
+        run: python -m pip install --disable-pip-version-check -r installer/requirements.lock
+      - name: Verify bundled firmware images
+        run: python installer/firmware_integrity.py
+      - name: Collect dependency license texts
+        run: python installer/copy_third_party_licenses.py
+      - name: Build standalone esptool helper
+        run: python -m PyInstaller --clean --noconfirm --distpath installer/dist/esptool --workpath installer/build/esptool installer/esptool.spec
+      - name: Build desktop application
+        run: python -m PyInstaller --clean --noconfirm --distpath installer/dist --workpath installer/build/app installer/ForcelCodexInstaller.spec
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p installer/release-files
+          ditto -c -k --sequesterRsrc --keepParent "installer/dist/Forcel Codex Installer.app" "installer/release-files/ForcelCodexInstaller-${{ matrix.target }}.zip"
+      - name: Package Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force installer/release-files | Out-Null
+          Compress-Archive -Path installer/dist/ForcelCodexInstaller -DestinationPath installer/release-files/ForcelCodexInstaller-${{ matrix.target }}.zip -Force
+      - name: Package Linux app
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p installer/release-files
+          tar -C installer/dist -czf installer/release-files/ForcelCodexInstaller-${{ matrix.target }}.tar.gz ForcelCodexInstaller
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer-${{ matrix.target }}
+          path: installer/release-files/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/installer-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: installer-*
+          path: release-files
+          merge-multiple: true
+      - name: Publish installer packages to the tagged GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release-files/* --title "$GITHUB_REF_NAME" --generate-notes
