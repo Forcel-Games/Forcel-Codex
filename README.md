@@ -39,11 +39,22 @@ Swipe left or right on the screen to change views.
 
 The tested build is for one board: **ESP32-2432S028**, the 2.8-inch CYD with an ILI9341 display and XPT2046 resistive touch controller. “CYD” covers a lot of board variants; a similar name does not guarantee the same display or pinout. Check the [compatibility notes](docs/COMPATIBILITY.md) before flashing a different revision.
 
+## Download
+
+Choose the package for your computer:
+
+| System | Download |
+| --- | --- |
+| macOS · Apple silicon | [Download ZIP](https://github.com/Forcel-Games/Forcel-Codex/releases/latest/download/ForcelCodexInstaller-macos-arm64.zip) |
+| macOS · Intel | [Download ZIP](https://github.com/Forcel-Games/Forcel-Codex/releases/latest/download/ForcelCodexInstaller-macos-intel.zip) |
+| Windows · 64-bit | [Download ZIP](https://github.com/Forcel-Games/Forcel-Codex/releases/latest/download/ForcelCodexInstaller-windows-x64.zip) |
+| Linux · 64-bit | [Download TAR.GZ](https://github.com/Forcel-Games/Forcel-Codex/releases/latest/download/ForcelCodexInstaller-linux-x64.tar.gz) |
+
+These links will work after the first installer release is published. Until then, use the [build-from-source instructions](docs/INSTALLATION.md).
+
 ## Install
 
 The desktop installer writes the firmware over USB. Choose **Clean install** to erase the board first, or **Update and keep settings** to preserve saved Wi-Fi and sign-in data.
-
-Installer downloads will be attached to GitHub Releases. Until the first release is available, build the app using the [installation guide](docs/INSTALLATION.md). Packages are built separately for macOS Apple silicon, macOS Intel, Windows, and Linux.
 
 After flashing, connect the board to power. If Wi-Fi is not configured, it starts an open network called **FORCEL-CODEX**. Connect your phone to it, add a Wi-Fi network with internet access, then follow the authorization link and code shown on the display. Once linked, the board reconnects on its own.
 
