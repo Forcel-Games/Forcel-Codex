@@ -18,7 +18,7 @@ constexpr char REDIRECT_URI[] = "https://auth.openai.com/deviceauth/callback";
 constexpr char TOKEN_URL[] = "https://auth.openai.com/oauth/token";
 constexpr uint32_t USAGE_POLL_MS = 60000;
 
-#include "isrg_root.h"
+#include "trusted_roots.h"
 
 Preferences prefs;
 UsageWindow quota5h;
@@ -34,7 +34,9 @@ String authorizationCode;
 String wifiSsid;
 String status = "Connecting";
 uint32_t accessExpiresAt = 0;
-uint32_t lastUsageAt = 0;
+uint32_t lastTokenRefreshAt = 0;
+uint32_t nextUsageAttemptAt = 0;
+uint32_t usageRetryDelayMs = 15000;
 uint32_t nextDevicePollAt = 0;
 uint32_t devicePollSeconds = 5;
 uint32_t lastQuotaAt = 0;
@@ -42,6 +44,7 @@ uint32_t nextRecoveryAt = 0;
 uint32_t nextRefreshAttemptAt = 0;
 uint32_t nextWifiReconnectAt = 0;
 bool quotaAvailable = false;
+NetworkProgressCallback startupProgress = nullptr;
 
 String readStoredString(const char *key) {
   return prefs.isKey(key) ? prefs.getString(key, "") : String();
@@ -86,6 +89,15 @@ bool persistPendingAuth() {
 
 bool epochReady() { return time(nullptr) > 1700000000; }
 
+bool deadlineReached(uint32_t deadline) {
+  return static_cast<int32_t>(millis() - deadline) >= 0;
+}
+
+void scheduleUsageRetry() {
+  nextUsageAttemptAt = millis() + usageRetryDelayMs;
+  usageRetryDelayMs = min<uint32_t>(usageRetryDelayMs * 2, 300000);
+}
+
 String oauthErrorCode(const String &body) {
   DynamicJsonDocument doc(512);
   if (deserializeJson(doc, body)) return "respuesta-no-json";
@@ -120,7 +132,13 @@ String urlEncode(const String &input) {
 int request(const char *url, const String &method, const String &body,
             const char *contentType, String &response, bool usage = false) {
   WiFiClientSecure tls;
-  tls.setCACert(ISRG_ROOT_X1);
+  // Keep certificate verification enabled while trusting the current roots
+  // used by both auth.openai.com and chatgpt.com.
+  if (!epochReady()) {
+    status = "Syncing clock";
+    return -2;
+  }
+  tls.setCACert(OPENAI_TRUSTED_ROOTS);
   HTTPClient http;
   http.setConnectTimeout(12000);
   http.setTimeout(15000);
@@ -136,6 +154,11 @@ int request(const char *url, const String &method, const String &body,
   }
   const int code = method == "GET" ? http.GET() : http.POST(body);
   Serial.printf("Forcel request status: %d\n", code);
+  if (code < 0) {
+    char tlsError[128] = {};
+    if (tls.lastError(tlsError, sizeof(tlsError)))
+      Serial.printf("Forcel TLS transport error: %s\n", tlsError);
+  }
   if (code > 0) response = http.getString();
   http.end();
   return code;
@@ -219,18 +242,24 @@ bool storeTokens(DynamicJsonDocument &tokenDoc) {
   accessToken = tokenDoc["access_token"] | "";
   refreshToken = tokenDoc["refresh_token"] | refreshToken;
   const String identityToken = tokenDoc["id_token"] | "";
-  if (accessToken.isEmpty() || refreshToken.isEmpty() || identityToken.isEmpty()) {
-    Serial.printf("Forcel token response incomplete (access=%u refresh=%u identity=%u)\n",
-                  accessToken.length(), refreshToken.length(), identityToken.length());
+  if (accessToken.isEmpty() || refreshToken.isEmpty()) {
+    Serial.printf("Forcel token response incomplete (access=%u refresh=%u)\n",
+                  accessToken.length(), refreshToken.length());
     return false;
   }
   if (accountId.isEmpty()) {
+    if (identityToken.isEmpty()) {
+      Serial.println("Forcel initial sign-in response has no identity token");
+      return false;
+    }
     if (!extractAccountId(identityToken, accountId) && !extractAccountId(accessToken, accountId)) {
       Serial.println("Forcel could not read account id from returned tokens");
       return false;
     }
   }
-  accessExpiresAt = static_cast<uint32_t>(time(nullptr) + (tokenDoc["expires_in"] | 3600));
+  const uint32_t now = static_cast<uint32_t>(time(nullptr));
+  const uint32_t expiresIn = tokenDoc["expires_in"] | 3600;
+  accessExpiresAt = now + expiresIn;
   prefs.putString("access", accessToken);
   prefs.putString("refresh", refreshToken);
   prefs.putString("account", accountId);
@@ -247,7 +276,10 @@ bool storeTokens(DynamicJsonDocument &tokenDoc) {
   }
   clearPendingAuth();
   nextRefreshAttemptAt = 0;
-  Serial.println("Forcel Codex session saved in device storage");
+  lastTokenRefreshAt = millis();
+  Serial.printf("Forcel session saved: now=%lu expires_in=%lu access_exp=%lu\n",
+                static_cast<unsigned long>(now), static_cast<unsigned long>(expiresIn),
+                static_cast<unsigned long>(accessExpiresAt));
   status = "Session active";
   state = PanelLinkState::Ready;
   return true;
@@ -395,15 +427,24 @@ bool refreshAccessToken() {
       nextRecoveryAt = 0;
     } else {
       state = PanelLinkState::Ready;
-      status = "Session saved; retrying";
+      status = "Retrying sync";
       nextRefreshAttemptAt = millis() + 60000;
     }
     return false;
   }
-  DynamicJsonDocument tokenDoc(2048);
-  if (deserializeJson(tokenDoc, response) || !storeTokens(tokenDoc)) {
+  DynamicJsonDocument tokenDoc(8192);
+  const DeserializationError parseError = deserializeJson(tokenDoc, response);
+  if (parseError) {
+    Serial.printf("Forcel refresh response parse failed: %s (%u bytes)\n",
+                  parseError.c_str(), static_cast<unsigned>(response.length()));
     state = PanelLinkState::Ready;
-    status = "Session saved; retrying";
+    status = "Retrying sync";
+    nextRefreshAttemptAt = millis() + 60000;
+    return false;
+  }
+  if (!storeTokens(tokenDoc)) {
+    state = PanelLinkState::Ready;
+    status = "Retrying sync";
     nextRefreshAttemptAt = millis() + 60000;
     return false;
   }
@@ -422,25 +463,43 @@ bool fetchUsage() {
   String response;
   const int code = request(USAGE_URL, "GET", "", "", response, true);
   if (code == 401) {
-    if (millis() >= nextRefreshAttemptAt && refreshAccessToken()) return fetchUsage();
+    const String error = oauthErrorCode(response);
+    Serial.printf("Forcel usage authorization rejected: HTTP 401 (%s); now=%lu access_exp=%lu\n",
+                  error.c_str(), static_cast<unsigned long>(time(nullptr)),
+                  static_cast<unsigned long>(accessExpiresAt));
+    const bool refreshCooldownElapsed = lastTokenRefreshAt == 0 ||
+        static_cast<uint32_t>(millis() - lastTokenRefreshAt) >= 60000;
+    if (refreshCooldownElapsed && deadlineReached(nextRefreshAttemptAt) && refreshAccessToken())
+      return fetchUsage();
+    if (state == PanelLinkState::Ready) {
+      status = "Usage unavailable";
+      scheduleUsageRetry();
+    }
     return false;
   }
   if (code != 200) {
     Serial.printf("Forcel usage read failed: HTTP %d\n", code);
+    if (code == -2) {
+      scheduleUsageRetry();
+      return false;
+    }
     if (code == 403) status = "Usage unavailable";
     else if (code >= 500 || code < 0) status = "Retrying sync";
     else status = "No usage data";
+    scheduleUsageRetry();
     return false;
   }
 
   DynamicJsonDocument doc(4096);
   if (deserializeJson(doc, response)) {
     status = "Invalid usage response";
+    scheduleUsageRetry();
     return false;
   }
   JsonVariantConst limits = doc["rate_limit"];
   if (limits.isNull()) {
     status = "Usage data unavailable";
+    scheduleUsageRetry();
     return false;
   }
   UsageWindow first, second;
@@ -456,9 +515,12 @@ bool fetchUsage() {
   quotaAvailable = quota5h.durationMinutes > 0 || quotaWeek.durationMinutes > 0;
   if (!quotaAvailable) {
     status = "Usage data unavailable";
+    scheduleUsageRetry();
     return false;
   }
   lastQuotaAt = millis();
+  nextUsageAttemptAt = lastQuotaAt + USAGE_POLL_MS;
+  usageRetryDelayMs = 15000;
   nextRecoveryAt = 0;
   status = "Synced";
   state = PanelLinkState::Ready;
@@ -466,7 +528,10 @@ bool fetchUsage() {
 }
 }  // namespace
 
-void networkBegin() {
+void networkBegin(NetworkProgressCallback progressCallback) {
+  startupProgress = progressCallback;
+  if (startupProgress)
+    startupProgress("FORCEL CODEX", "CONNECTING TO WI-FI", "PLEASE WAIT");
   prefs.begin("forcel-codex", false);
   accessToken = readStoredString("access");
   refreshToken = readStoredString("refresh");
@@ -504,13 +569,22 @@ void networkBegin() {
       "label{color:#d4d1d0!important}</style>");
   manager.setConfigPortalTimeout(0);
   manager.setConnectTimeout(25);
+  manager.setAPCallback([](WiFiManager *) {
+    state = PanelLinkState::WifiSetup;
+    status = "Set up Wi-Fi";
+    if (startupProgress)
+      startupProgress("WI-FI SETUP", "CONNECT PHONE TO", "FORCEL-CODEX / 2.4 GHz");
+    Serial.println("Forcel Wi-Fi setup portal active; phone setup is required");
+  });
   if (!manager.autoConnect("FORCEL-CODEX")) {
     state = PanelLinkState::Error;
     status = "Set up Wi-Fi";
     return;
   }
   wifiSsid = WiFi.SSID();
-  Serial.println("Forcel Wi-Fi connected");
+  Serial.printf("Forcel Wi-Fi connected: RSSI %d dBm, channel %d\n", WiFi.RSSI(), WiFi.channel());
+  if (startupProgress)
+    startupProgress("FORCEL CODEX", "WI-FI CONNECTED", "SYNCING USAGE");
   configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
   const uint32_t waitStart = millis();
   while (!epochReady() && millis() - waitStart < 8000) delay(100);
@@ -540,7 +614,7 @@ void networkTick() {
     }
     return;
   }
-  if (state == PanelLinkState::Error && nextRecoveryAt && millis() >= nextRecoveryAt) {
+  if (state == PanelLinkState::Error && nextRecoveryAt && deadlineReached(nextRecoveryAt)) {
     if (!authorizationCode.isEmpty() || (!deviceAuthId.isEmpty() && !userCode.isEmpty())) {
       state = PanelLinkState::Linking;
       status = authorizationCode.isEmpty() ? "Pairing pending" : "Retrying sign-in";
@@ -551,7 +625,7 @@ void networkTick() {
     return;
   }
   if (state == PanelLinkState::Offline) {
-    if (nextRecoveryAt && millis() < nextRecoveryAt) return;
+    if (nextRecoveryAt && !deadlineReached(nextRecoveryAt)) return;
     nextRecoveryAt = 0;
     if (!deviceAuthId.isEmpty()) {
       state = PanelLinkState::Linking;
@@ -560,7 +634,7 @@ void networkTick() {
     } else if (!accessToken.isEmpty()) {
       state = PanelLinkState::Ready;
       status = "Reconnecting";
-      lastUsageAt = 0;
+      nextUsageAttemptAt = millis();
     } else {
       requestUserCode();
       return;
@@ -571,16 +645,10 @@ void networkTick() {
     nextDevicePollAt = millis() + max<uint32_t>(devicePollSeconds, 3) * 1000;
     if (state == PanelLinkState::Ready) fetchUsage();
   }
-  if (state == PanelLinkState::Ready && millis() - lastUsageAt >= USAGE_POLL_MS) {
-    lastUsageAt = millis();
+  if (state == PanelLinkState::Ready && deadlineReached(nextUsageAttemptAt)) {
     if ((accessExpiresAt == 0 || (epochReady() && time(nullptr) + 120 >= accessExpiresAt)) &&
         millis() >= nextRefreshAttemptAt) refreshAccessToken();
-    if (state == PanelLinkState::Ready && !fetchUsage()) {
-      if (lastQuotaAt && millis() - lastQuotaAt > 120000) {
-        state = PanelLinkState::Offline;
-        nextRecoveryAt = millis() + 30000;
-      }
-    }
+    if (state == PanelLinkState::Ready) fetchUsage();
   }
 }
 

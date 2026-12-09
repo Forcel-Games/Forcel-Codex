@@ -9,7 +9,8 @@ struct UsageWindow {
 
 enum class PanelLinkState : uint8_t { WifiSetup, Linking, Ready, Offline, Error };
 
-void networkBegin();
+using NetworkProgressCallback = void (*)(const char *, const char *, const char *);
+void networkBegin(NetworkProgressCallback progressCallback = nullptr);
 void networkTick();
 void retryAuthorization();
 PanelLinkState linkState();

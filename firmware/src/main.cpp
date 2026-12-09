@@ -550,23 +550,28 @@ void handleSwipe() {
   }
 }
 
-void drawWifiSetup() {
+void drawStartupProgress(const char *title, const char *firstLine, const char *secondLine) {
   display.fillScreen(INK);
   drawForcelLogo(124, 18);
   display.setTextDatum(MC_DATUM);
   display.setTextColor(GOLD, INK);
-  display.drawString("CODEX  /  FORCEL", 160, 113, 4);
+  display.drawString(title, 160, 113, 4);
   display.setTextColor(PAPER, INK);
-  display.drawString("CONNECT TO FORCEL-CODEX", 160, 153, 2);
+  display.drawString(firstLine, 160, 153, 2);
   display.setTextColor(QUIET, INK);
-  display.drawString("SET UP WI-FI", 160, 181, 2);
+  display.drawString(secondLine, 160, 181, 2);
   display.setTextDatum(TL_DATUM);
 }
 }  // namespace
 
 void setup() {
   Serial.begin(115200);
+  setCpuFrequencyMhz(80);
+  Serial.printf("Forcel reset reason: %d\n", static_cast<int>(esp_reset_reason()));
+  pinMode(21, OUTPUT);
+  digitalWrite(21, LOW);
   display.init();
+  digitalWrite(21, HIGH);
   display.setRotation(1);
   display.setSwapBytes(true);
   display.fillScreen(INK);
@@ -576,8 +581,7 @@ void setup() {
   TFT_eTouchBase::Calibation calibration = {233, 3785, 3731, 120, 2};
   touch.setCalibration(calibration);
 
-  drawWifiSetup();
-  networkBegin();
+  networkBegin(drawStartupProgress);
   page = hasQuota() ? 0 : 2;
   drawPage();
 }
